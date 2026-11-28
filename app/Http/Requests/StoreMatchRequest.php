@@ -5,6 +5,7 @@ namespace App\Http\Requests;
 use App\Data\MatchRoster;
 use App\Data\MatchSettings;
 use App\Models\Player;
+use App\Support\OrphanStatsRelinker;
 use Illuminate\Foundation\Http\FormRequest;
 use Illuminate\Validation\Rule;
 use Illuminate\Validation\Validator;
@@ -80,6 +81,7 @@ class StoreMatchRequest extends FormRequest
         $team = $this->user();
         $ownPlayerIds = $team->players()->pluck('id')->map(fn ($id): int => (int) $id)->all();
         $ownPlayerLookup = array_flip($ownPlayerIds);
+        $uniquePlayersByName = OrphanStatsRelinker::uniquePlayerMapForUser((int) $team->id);
         $roster = $this->roster();
 
         $attributes = [];
@@ -95,6 +97,9 @@ class StoreMatchRequest extends FormRequest
             $scorerName = ! $scorerExists && $rosterScorer !== null && trim($rosterScorer['name']) !== ''
                 ? $rosterScorer['name']
                 : $goal['scorer_name'];
+            $scorerId = $scorerExists
+                ? $rawScorerId
+                : ($uniquePlayersByName[OrphanStatsRelinker::normalizeName((string) $scorerName)] ?? null);
 
             $rawAssistId = isset($goal['assist_id']) ? (int) $goal['assist_id'] : null;
             $assistExists = $rawAssistId !== null && isset($ownPlayerLookup[$rawAssistId]);
@@ -105,11 +110,16 @@ class StoreMatchRequest extends FormRequest
                     ? $rosterAssist['name']
                     : ($goal['assist_name'] ?? $rosterAssist['name'] ?? null))
                 : ($goal['assist_name'] ?? null);
+            $assistId = $assistExists
+                ? $rawAssistId
+                : ($assistName !== null
+                    ? ($uniquePlayersByName[OrphanStatsRelinker::normalizeName((string) $assistName)] ?? null)
+                    : null);
 
             $attributes[] = [
                 'user_id' => $team->id,
-                'scorer_id' => $scorerExists ? $rawScorerId : null,
-                'assist_id' => $assistExists ? $rawAssistId : null,
+                'scorer_id' => $scorerId,
+                'assist_id' => $assistId,
                 'scorer_name' => $scorerName,
                 'assist_name' => $assistName,
                 'team' => $goal['team'],
@@ -129,7 +139,21 @@ class StoreMatchRequest extends FormRequest
         $team = $this->user();
         $ownPlayerIds = $team->players()->pluck('id')->map(fn ($id): int => (int) $id)->all();
         $ownPlayerLookup = array_flip($ownPlayerIds);
+        $uniquePlayersByName = OrphanStatsRelinker::uniquePlayerMapForUser((int) $team->id);
         $roster = $this->roster();
+
+        $reservedPlayerIds = [];
+        foreach ([$roster->home->players, $roster->away->players] as $players)
+        {
+            foreach ($players as $player)
+            {
+                $rawId = (int) $player['id'];
+                if (isset($ownPlayerLookup[$rawId]))
+                {
+                    $reservedPlayerIds[$rawId] = true;
+                }
+            }
+        }
 
         $attributes = [];
         $seenPlayerIds = [];
@@ -139,19 +163,34 @@ class StoreMatchRequest extends FormRequest
             foreach ($players as $player)
             {
                 $rawPlayerId = (int) $player['id'];
+                $name = trim((string) $player['name']);
                 $playerExists = isset($ownPlayerLookup[$rawPlayerId]);
-                $playerId = $playerExists ? $rawPlayerId : null;
 
-                if ($playerId !== null)
+                if ($playerExists)
                 {
-                    if (isset($seenPlayerIds[$playerId]))
+                    if (isset($seenPlayerIds[$rawPlayerId]))
                     {
                         continue;
                     }
+                    $playerId = $rawPlayerId;
                     $seenPlayerIds[$playerId] = true;
                 }
+                else
+                {
+                    $candidateId = $name !== ''
+                        ? ($uniquePlayersByName[OrphanStatsRelinker::normalizeName($name)] ?? null)
+                        : null;
 
-                $name = trim((string) $player['name']);
+                    if ($candidateId !== null && ! isset($reservedPlayerIds[$candidateId]) && ! isset($seenPlayerIds[$candidateId]))
+                    {
+                        $playerId = $candidateId;
+                        $seenPlayerIds[$playerId] = true;
+                    }
+                    else
+                    {
+                        $playerId = null;
+                    }
+                }
 
                 $attributes[] = [
                     'user_id' => $team->id,

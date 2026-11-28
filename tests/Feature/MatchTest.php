@@ -681,6 +681,77 @@ test('aceita partida com id de jogador inexistente salvando nome do roster e ids
         ->and($stats->firstWhere('name', 'Passador Removido')['assists'])->toBe(1);
 });
 
+test('StoreMatchRequest religa automaticamente por nome único normalizado quando o id do roster foi excluído e recriado, mantendo null para nome ambíguo', function () {
+    [$team, $recreatedAndre] = $this->teamWithPlayer();
+    $recreatedAndre->update(['name' => 'André', 'jersey_number' => 10, 'level' => 4.5]);
+    $archivedUnique = Player::factory()->for($team)->create([
+        'name' => 'Garçom Veterano',
+        'jersey_number' => 8,
+        'level' => 4.0,
+        'archived_at' => now(),
+        'present' => false,
+    ]);
+    // Nome ambíguo (2 jogadores com mesmo nome normalizado)
+    Player::factory()->for($team)->create(['name' => 'Pedro', 'jersey_number' => 20, 'level' => 3.0]);
+    Player::factory()->for($team)->create(['name' => 'PEDRO', 'jersey_number' => 21, 'level' => 3.0]);
+
+    $payload = matchPayload($team, $recreatedAndre);
+    $deletedAndreOldId = 999101;
+    $deletedGarcomOldId = 999102;
+    $deletedPedroOldId = 999103;
+
+    $payload['home_score'] = 1;
+    $payload['away_score'] = 1;
+    $payload['roster']['home']['players'] = [
+        ['id' => $deletedAndreOldId, 'name' => '  ANDRE  ', 'jersey_number' => 10, 'level' => 4.5, 'photo_url' => null],
+        ['id' => $deletedGarcomOldId, 'name' => 'garcom   veterano', 'jersey_number' => 8, 'level' => 4.0, 'photo_url' => null],
+    ];
+    $payload['roster']['away']['players'] = [
+        ['id' => $deletedPedroOldId, 'name' => 'Pedro', 'jersey_number' => 20, 'level' => 3.0, 'photo_url' => null],
+    ];
+    $payload['goals'] = [
+        [
+            'id' => 'g-relinked',
+            'team' => 'home',
+            'scorer_id' => $deletedAndreOldId,
+            'scorer_name' => '  ANDRE  ',
+            'assist_id' => $deletedGarcomOldId,
+            'assist_name' => 'garcom   veterano',
+            'period' => 1,
+            'elapsed_seconds' => 40,
+            'remaining_seconds' => 560,
+            'recorded_at' => now()->subMinutes(15)->toISOString(),
+        ],
+        [
+            'id' => 'g-ambiguous',
+            'team' => 'away',
+            'scorer_id' => $deletedPedroOldId,
+            'scorer_name' => 'Pedro',
+            'assist_id' => null,
+            'assist_name' => null,
+            'period' => 2,
+            'elapsed_seconds' => 120,
+            'remaining_seconds' => 480,
+            'recorded_at' => now()->subMinutes(10)->toISOString(),
+        ],
+    ];
+
+    $this->actingAs($team)->postJson('/partidas', $payload)->assertCreated();
+
+    $match = HockeyMatch::withoutGlobalScopes()->latest('id')->firstOrFail();
+    $homeGoal = Goal::withoutGlobalScopes()->where('match_id', $match->id)->where('team', 'home')->firstOrFail();
+    $awayGoal = Goal::withoutGlobalScopes()->where('match_id', $match->id)->where('team', 'away')->firstOrFail();
+
+    expect((int) $homeGoal->scorer_id)->toBe($recreatedAndre->id)
+        ->and((int) $homeGoal->assist_id)->toBe($archivedUnique->id)
+        ->and($awayGoal->scorer_id)->toBeNull();
+
+    $matchPlayers = MatchPlayer::withoutGlobalScopes()->where('match_id', $match->id)->get();
+    expect($matchPlayers->firstWhere('player_id', $recreatedAndre->id))->not->toBeNull()
+        ->and($matchPlayers->firstWhere('player_id', $archivedUnique->id))->not->toBeNull()
+        ->and($matchPlayers->where('team', 'away')->first()?->player_id)->toBeNull();
+});
+
 test('rejeita partida com id de jogador pertencente a outro usuário mesmo se arquivado', function () {
     [$team, $mine] = $this->teamWithPlayer();
     [$otherTeam, $foreignPlayer] = $this->teamWithPlayer();

@@ -90,9 +90,9 @@ final readonly class PlayerStatsCalculator
      */
     public function playerTotals(int $userId, int $playerId, array $period): array
     {
-        $goals = (int) ($this->goalCounts($userId, 'scorer_id', $period, $playerId)->value('total') ?? 0);
-        $assists = (int) ($this->goalCounts($userId, 'assist_id', $period, $playerId)->value('total') ?? 0);
-        $games = (int) ($this->appearanceCounts($userId, $period, $playerId)->value('total') ?? 0);
+        $goals = $this->extractTotal($this->goalCounts($userId, 'scorer_id', $period, $playerId));
+        $assists = $this->extractTotal($this->goalCounts($userId, 'assist_id', $period, $playerId));
+        $games = $this->extractTotal($this->appearanceCounts($userId, $period, $playerId));
 
         return ['goals' => $goals, 'assists' => $assists, 'points' => $goals + $assists, 'games' => $games];
     }
@@ -106,7 +106,7 @@ final readonly class PlayerStatsCalculator
         $matches = DB::table('matches')->where('user_id', $userId);
         $this->applyPeriod($matches, $period);
         $total = (int) $matches->count();
-        $games = (int) ($this->appearanceCounts($userId, $period, $playerId)->value('total') ?? 0);
+        $games = $this->extractTotal($this->appearanceCounts($userId, $period, $playerId));
         $last = DB::table('match_players')->join('matches', 'matches.id', '=', 'match_players.match_id')
             ->where('match_players.user_id', $userId)->where('match_players.player_id', $playerId)->where('match_players.present', true)
             ->where('matches.user_id', $userId)->selectRaw('max(coalesce(matches.finished_at, matches.started_at, matches.created_at)) as last_played_at');
@@ -117,6 +117,14 @@ final readonly class PlayerStatsCalculator
             'percentage' => $total > 0 ? round(($games / $total) * 100, 1) : 0.0,
             'last_match_at' => $date ? CarbonImmutable::parse($date)->timezone($this->displayTimezone())->format('d/m/Y H:i') : null,
         ];
+    }
+
+    private function extractTotal(Builder $query): int
+    {
+        /** @var object{total?: int|numeric-string}|null $row */
+        $row = $query->first();
+
+        return isset($row->total) ? (int) $row->total : 0;
     }
 
     /**

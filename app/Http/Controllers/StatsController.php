@@ -4,6 +4,7 @@ namespace App\Http\Controllers;
 
 use App\Models\HockeyMatch;
 use App\Models\Player;
+use App\Support\OrphanStatsRelinker;
 use App\Support\PlayerStatsCalculator;
 use Carbon\CarbonImmutable;
 use Illuminate\Http\Request;
@@ -136,22 +137,22 @@ final class StatsController extends Controller
         foreach ($orphanGoals as $row)
         {
             $name = trim($row['player_name']);
-            if ($name === '')
+            $key = OrphanStatsRelinker::normalizeName($name);
+            if ($key === '')
             {
                 continue;
             }
-            $key = mb_strtolower($name);
             $orphans[$key] ??= ['name' => $name, 'goals' => 0, 'assists' => 0];
             $orphans[$key]['goals'] += $row['total'];
         }
         foreach ($orphanAssists as $row)
         {
             $name = trim($row['player_name']);
-            if ($name === '')
+            $key = OrphanStatsRelinker::normalizeName($name);
+            if ($key === '')
             {
                 continue;
             }
-            $key = mb_strtolower($name);
             $orphans[$key] ??= ['name' => $name, 'goals' => 0, 'assists' => 0];
             $orphans[$key]['assists'] += $row['total'];
         }
@@ -165,13 +166,21 @@ final class StatsController extends Controller
                 $orphanGames->join('matches as stat_matches', 'stat_matches.id', '=', 'match_players.match_id')->where('stat_matches.user_id', $userId);
                 $this->calculator->applyPeriod($orphanGames, $period, 'stat_matches');
             }
-            $gamesByName = $orphanGames->groupByRaw('trim(match_players.player_name)')->pluck('total', 'player_name');
+            $gamesByName = [];
+            foreach ($orphanGames->groupByRaw('trim(match_players.player_name)')->get() as $row)
+            {
+                $key = OrphanStatsRelinker::normalizeName((string) $row->player_name);
+                if ($key !== '')
+                {
+                    $gamesByName[$key] = ($gamesByName[$key] ?? 0) + (int) $row->total;
+                }
+            }
             $id = -1;
             foreach ($orphans as $key => $orphan)
             {
                 $rows[] = ['id' => $id--, 'name' => $orphan['name'], 'jersey_number' => 0, 'level' => '3.0', 'present' => false,
                     'photo_url' => null, 'goals' => $orphan['goals'], 'assists' => $orphan['assists'], 'points' => $orphan['goals'] + $orphan['assists'],
-                    'games' => (int) ($gamesByName[$orphan['name']] ?? 1)];
+                    'games' => (int) ($gamesByName[$key] ?? 1)];
             }
             usort($rows, static fn (array $a, array $b): int => [$b['points'], $b['goals'], $b['assists'], mb_strtolower((string) ($a['name'] ?? ''))] <=> [$a['points'], $a['goals'], $a['assists'], mb_strtolower((string) ($b['name'] ?? ''))]);
         }
@@ -248,10 +257,10 @@ final class StatsController extends Controller
      */
     private function playerMatches(int $userId, Player $player, array $period): LengthAwarePaginator
     {
-        $goals = DB::table('goals')->selectRaw('match_id, sum(case when scorer_id = ? then 1 else 0 end) as player_goals, sum(case when assist_id = ? then 1 else 0 end) as player_assists', [$player->id, $player->id])->groupBy('match_id');
+        $goals = DB::table('goals')->where('user_id', $userId)->selectRaw('match_id, sum(case when scorer_id = ? then 1 else 0 end) as player_goals, sum(case when assist_id = ? then 1 else 0 end) as player_assists', [$player->id, $player->id])->groupBy('match_id');
         $query = HockeyMatch::query()->join('match_players', 'match_players.match_id', '=', 'matches.id')
             ->leftJoinSub($goals, 'personal_goals', fn ($join) => $join->on('matches.id', '=', 'personal_goals.match_id'))
-            ->where('matches.user_id', $userId)->where('match_players.player_id', $player->id)->where('match_players.present', true)
+            ->where('matches.user_id', $userId)->where('match_players.user_id', $userId)->where('match_players.player_id', $player->id)->where('match_players.present', true)
             ->select('matches.*', 'match_players.team as player_side')->selectRaw('coalesce(personal_goals.player_goals, 0) as player_goals, coalesce(personal_goals.player_assists, 0) as player_assists')
             ->orderByDesc(DB::raw('coalesce(matches.finished_at, matches.started_at, matches.created_at)'));
         $this->calculator->applyPeriod($query->getQuery(), $period);

@@ -5,9 +5,12 @@ use App\Models\HockeyMatch;
 use App\Models\MatchPlayer;
 use App\Models\Player;
 use App\Support\MatchPlayersBackfill;
+use App\Support\OrphanStatsRelinker;
+use App\Support\PlayerStatsCalculator;
 use Illuminate\Database\Events\QueryExecuted;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Route;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
 use Inertia\Testing\AssertableInertia as Assert;
 
@@ -707,4 +710,420 @@ test('migration de link público de jogadores é reversível e não destrutiva',
         ->and($reloaded->jersey_number)->toBe(77)
         ->and($reloaded->public_token)->toBeNull()
         ->and($reloaded->public_enabled_at)->toBeNull();
+});
+
+test('relinker religa gols, assistências e participações órfãs de jogador excluído fisicamente e recriado com variação de acento e caixa, sincronizando cartão, histórico, evolução, ranking e presença', function () {
+    [$team, $oldAndre] = $this->teamWithPlayer();
+    $oldAndre->update(['name' => 'André', 'jersey_number' => 10, 'level' => 4.5]);
+    $bia = Player::factory()->for($team)->create(['name' => 'Bia', 'jersey_number' => 11, 'level' => 4.0]);
+    $caio = Player::factory()->for($team)->create(['name' => 'Caio', 'jersey_number' => 12, 'level' => 3.5]);
+
+    $snake = fn (Player $p, ?string $customName = null): array => [
+        'id' => $p->id,
+        'name' => $customName ?? $p->name,
+        'jersey_number' => $p->jersey_number,
+        'level' => (float) $p->level,
+        'photo_url' => null,
+    ];
+
+    // 5 partidas antigas em que André jogou (4 gols e 3 assistências no total)
+    $oldDates = [
+        ['2026-10-10T23:00:00Z', '2026-10-10T23:30:00Z'],
+        ['2026-10-17T23:00:00Z', '2026-10-17T23:30:00Z'],
+        ['2026-11-05T23:00:00Z', '2026-11-05T23:30:00Z'],
+        ['2026-11-12T23:00:00Z', '2026-11-12T23:30:00Z'],
+        ['2026-11-19T23:00:00Z', '2026-11-19T23:30:00Z'],
+    ];
+
+    foreach ($oldDates as $index => [$startedAt, $finishedAt])
+    {
+        $andreScored = $index < 4; // 4 gols nas partidas 0..3
+        $andreAssisted = $index < 3; // 3 assistências nas partidas 0..2
+        $goals = [];
+
+        if ($andreScored)
+        {
+            $goals[] = [
+                'id' => "old-g1-{$index}",
+                'team' => 'home',
+                'scorer_id' => $oldAndre->id,
+                'scorer_name' => $index % 2 === 0 ? 'André' : '  ANDRE  ',
+                'assist_id' => $bia->id,
+                'assist_name' => $bia->name,
+                'period' => 1,
+                'elapsed_seconds' => 45,
+                'remaining_seconds' => 555,
+                'recorded_at' => $startedAt,
+            ];
+        }
+
+        if ($andreAssisted)
+        {
+            $goals[] = [
+                'id' => "old-g2-{$index}",
+                'team' => 'home',
+                'scorer_id' => $bia->id,
+                'scorer_name' => $bia->name,
+                'assist_id' => $oldAndre->id,
+                'assist_name' => $index === 1 ? 'andré' : 'André',
+                'period' => 2,
+                'elapsed_seconds' => 120,
+                'remaining_seconds' => 480,
+                'recorded_at' => $startedAt,
+            ];
+        }
+
+        if ($goals === [])
+        {
+            $goals[] = [
+                'id' => "old-g3-{$index}",
+                'team' => 'away',
+                'scorer_id' => $caio->id,
+                'scorer_name' => $caio->name,
+                'assist_id' => null,
+                'assist_name' => null,
+                'period' => 1,
+                'elapsed_seconds' => 60,
+                'remaining_seconds' => 540,
+                'recorded_at' => $startedAt,
+            ];
+        }
+
+        $homeGoals = count(array_filter($goals, fn (array $g): bool => $g['team'] === 'home'));
+        $awayGoals = count(array_filter($goals, fn (array $g): bool => $g['team'] === 'away'));
+
+        $this->actingAs($team)->post('/partidas', [
+            'started_at' => $startedAt,
+            'finished_at' => $finishedAt,
+            'home_score' => $homeGoals,
+            'away_score' => $awayGoals,
+            'settings' => ['minutes' => 10, 'periods' => 2, 'rest_seconds' => 120, 'countdown_seconds' => 5],
+            'roster' => [
+                'home' => ['name' => 'Verdes', 'color' => '#166534', 'players' => [$snake($oldAndre, $index === 2 ? 'Andre' : 'André'), $snake($bia)]],
+                'away' => ['name' => 'Azuis', 'color' => '#2563eb', 'players' => [$snake($caio)]],
+            ],
+            'timeline' => [
+                ['at' => $startedAt, 'type' => 'start', 'period' => 1, 'elapsed_seconds' => 0],
+                ['at' => $finishedAt, 'type' => 'finish', 'period' => 2, 'elapsed_seconds' => 600],
+            ],
+            'goals' => $goals,
+        ])->assertRedirect();
+    }
+
+    // Simula cenário legado: apaga match_players antes do backfill, exclui o jogador fisicamente (disparando nullOnDelete em goals) e roda o backfill 000004
+    DB::table('match_players')->delete();
+    DB::table('players')->where('id', $oldAndre->id)->delete();
+
+    expect(DB::table('goals')->where('user_id', $team->id)->whereNull('scorer_id')->count())->toBe(4)
+        ->and(DB::table('goals')->where('user_id', $team->id)->whereNull('assist_id')->whereNotNull('assist_name')->count())->toBe(3);
+
+    MatchPlayersBackfill::run();
+
+    expect(DB::table('match_players')->where('user_id', $team->id)->whereNull('player_id')->count())->toBe(5);
+
+    // Recria o jogador com mesmo nome normalizado (variação de acento/caixa) e joga a 6ª partida (1 gol e 1 assistência)
+    $newAndre = Player::factory()->for($team)->create(['name' => 'André', 'jersey_number' => 10, 'level' => 4.5]);
+    expect($newAndre->id)->not->toBe($oldAndre->id);
+
+    $latestStartedAt = '2026-11-26T00:00:00Z';
+    $latestFinishedAt = '2026-11-26T00:21:00Z'; // 25/11/2026 21:21 em America/Sao_Paulo
+
+    $this->actingAs($team)->post('/partidas', [
+        'started_at' => $latestStartedAt,
+        'finished_at' => $latestFinishedAt,
+        'home_score' => 2,
+        'away_score' => 0,
+        'settings' => ['minutes' => 10, 'periods' => 2, 'rest_seconds' => 120, 'countdown_seconds' => 5],
+        'roster' => [
+            'home' => ['name' => 'Verdes', 'color' => '#166534', 'players' => [$snake($newAndre), $snake($bia)]],
+            'away' => ['name' => 'Azuis', 'color' => '#2563eb', 'players' => [$snake($caio)]],
+        ],
+        'timeline' => [
+            ['at' => $latestStartedAt, 'type' => 'start', 'period' => 1, 'elapsed_seconds' => 0],
+            ['at' => $latestFinishedAt, 'type' => 'finish', 'period' => 2, 'elapsed_seconds' => 600],
+        ],
+        'goals' => [
+            [
+                'id' => 'new-g1',
+                'team' => 'home',
+                'scorer_id' => $newAndre->id,
+                'scorer_name' => $newAndre->name,
+                'assist_id' => $bia->id,
+                'assist_name' => $bia->name,
+                'period' => 1,
+                'elapsed_seconds' => 30,
+                'remaining_seconds' => 570,
+                'recorded_at' => $latestStartedAt,
+            ],
+            [
+                'id' => 'new-g2',
+                'team' => 'home',
+                'scorer_id' => $bia->id,
+                'scorer_name' => $bia->name,
+                'assist_id' => $newAndre->id,
+                'assist_name' => $newAndre->name,
+                'period' => 2,
+                'elapsed_seconds' => 90,
+                'remaining_seconds' => 510,
+                'recorded_at' => $latestStartedAt,
+            ],
+        ],
+    ])->assertRedirect();
+
+    $migration = require database_path('migrations/2026_11_28_000006_relink_orphan_player_stats.php');
+
+    // Antes do relinker, apenas a 6ª partida está vinculada ao novo id (reproduzindo o sintoma exato: JOG 1, GOL 1, AST 1, PTS 2, FRQ 16,7%, PTS/J 2,00)
+    $beforeStats = app(PlayerStatsCalculator::class)->playerCardStats($team->id, $newAndre->id);
+    expect($beforeStats)->toMatchArray([
+        'games' => 1,
+        'goals' => 1,
+        'assists' => 1,
+        'points' => 2,
+        'points_per_game' => 2.0,
+        'frequency' => 16.7,
+        'last_match_at' => '25/11/2026 21:21',
+    ]);
+
+    $migration->up();
+
+    // Cartão e página do jogador devem contabilizar todas as 6 partidas, 5 gols e 4 assistências (9 pontos)
+    $playerPage = $this->actingAs($team)->get("/estatisticas/jogadores/{$newAndre->id}")->assertOk();
+    $playerPage->assertInertia(fn (Assert $page) => $page
+        ->component('stats/Player')
+        ->where('player.id', $newAndre->id)
+        ->where('player.games', 6)
+        ->where('player.goals', 5)
+        ->where('player.assists', 4)
+        ->where('player.points', 9)
+        ->where('player.points_per_game', 1.5)
+        ->where('player.frequency', 100)
+        ->where('player.last_match_at', '25/11/2026 21:21')
+        ->has('matches.data', 6)
+        ->has('trend', 2));
+
+    $playerProps = $playerPage->viewData('page')['props'];
+    $historyGoalsSum = collect($playerProps['matches']['data'])->sum('goals');
+    $historyAssistsSum = collect($playerProps['matches']['data'])->sum('assists');
+    $trendPointsSum = collect($playerProps['trend'])->sum('points');
+
+    expect($historyGoalsSum)->toBe(5)
+        ->and($historyAssistsSum)->toBe(4)
+        ->and($trendPointsSum)->toBe(9);
+
+    // Ranking deve ter apenas 1 linha para André (sem órfã duplicada com id negativo) e bater com o cartão
+    $rankingResponse = $this->actingAs($team)->get('/estatisticas')->assertOk();
+    $rankingPlayers = collect($rankingResponse->viewData('page')['props']['players']);
+    $andreRankingRows = $rankingPlayers->filter(
+        fn (array $row): bool => OrphanStatsRelinker::normalizeName((string) $row['name']) === 'andre'
+    );
+
+    expect($andreRankingRows)->toHaveCount(1)
+        ->and($rankingPlayers->where('id', '<', 0)->count())->toBe(0);
+
+    $andreRanking = $andreRankingRows->first();
+    expect($andreRanking)->not->toBeNull()
+        ->and($andreRanking['id'])->toBe($newAndre->id)
+        ->and($andreRanking['games'])->toBe(6)
+        ->and($andreRanking['goals'])->toBe(5)
+        ->and($andreRanking['assists'])->toBe(4)
+        ->and($andreRanking['points'])->toBe(9);
+
+    // Presença deve mostrar 6 de 6 jogos (100%) e última partida igual ao cartão
+    $attendanceResponse = $this->actingAs($team)->get('/estatisticas?aba=presenca')->assertOk();
+    $attendanceProps = $attendanceResponse->viewData('page')['props']['attendance'];
+    $andreAttendance = collect($attendanceProps['players'])->firstWhere('id', $newAndre->id);
+
+    expect($attendanceProps['total_games'])->toBe(6)
+        ->and($andreAttendance)->not->toBeNull()
+        ->and($andreAttendance['games'])->toBe(6)
+        ->and($andreAttendance['total_games'])->toBe(6)
+        ->and($andreAttendance['percentage'])->toBe(100.0)
+        ->and($andreAttendance['last_match_at'])->toBe('25/11/2026 21:21')
+        ->and($andreAttendance['games_since'])->toBe(0);
+});
+
+test('relinker não religa nomes ambíguos, respeita índice único em match_players, isola usuários diferentes, é idempotente e reverte no down apenas o que religou', function () {
+    [$team, $andre] = $this->teamWithPlayer();
+    $andre->update(['name' => '  André  ', 'jersey_number' => 10]);
+
+    // Dois jogadores com o mesmo nome normalizado (um ativo e um arquivado) -> ambíguo, NÃO deve religar
+    $joao1 = Player::factory()->for($team)->create(['name' => 'João Pedro', 'jersey_number' => 21]);
+    $joao2 = Player::factory()->for($team)->create([
+        'name' => 'JOAO   PEDRO',
+        'jersey_number' => 22,
+        'archived_at' => now(),
+        'present' => false,
+    ]);
+
+    // Jogador único arquivado -> DEVE religar normalmente
+    $archivedUnique = Player::factory()->for($team)->create([
+        'name' => 'Léo Arquivado',
+        'jersey_number' => 33,
+        'archived_at' => now(),
+        'present' => false,
+    ]);
+
+    // Outro usuário com jogador de mesmo nome ("André") e registros órfãos próprios
+    [$otherTeam, $otherAndre] = $this->teamWithPlayer();
+    $otherAndre->update(['name' => 'André', 'jersey_number' => 99]);
+
+    [$thirdTeam, $thirdOther] = $this->teamWithPlayer();
+    $thirdOther->update(['name' => 'Outro Nome', 'jersey_number' => 55]);
+
+    $this->actingAs($team)->post('/partidas', matchPayload($team, $andre, $joao1))->assertRedirect();
+    $match1 = HockeyMatch::withoutGlobalScopes()->where('user_id', $team->id)->latest('id')->firstOrFail();
+
+    $this->actingAs($team)->post('/partidas', matchPayload($team, $andre, $joao1))->assertRedirect();
+    $match2 = HockeyMatch::withoutGlobalScopes()->where('user_id', $team->id)->latest('id')->firstOrFail();
+
+    // Na partida 1, criamos órfãos para André (único), Léo Arquivado (único arquivado) e João Pedro (ambíguo)
+    DB::table('match_players')->where('match_id', $match1->id)->where('player_id', $andre->id)->update([
+        'player_id' => null,
+        'player_name' => 'ANDRE',
+    ]);
+    $orphanLeoMpId = DB::table('match_players')->insertGetId([
+        'match_id' => $match1->id,
+        'user_id' => $team->id,
+        'player_id' => null,
+        'player_name' => 'leo   arquivado',
+        'team' => 'away',
+        'present' => true,
+        'created_at' => now(),
+        'updated_at' => now(),
+    ]);
+    $orphanJoaoMpId = DB::table('match_players')->insertGetId([
+        'match_id' => $match1->id,
+        'user_id' => $team->id,
+        'player_id' => null,
+        'player_name' => 'Joao Pedro',
+        'team' => 'away',
+        'present' => true,
+        'created_at' => now(),
+        'updated_at' => now(),
+    ]);
+
+    // Na partida 2, André JÁ possui linha vinculada (match2, andre->id); inserimos também uma linha órfã duplicada com nome "André"
+    $collisionOrphanMpId = DB::table('match_players')->insertGetId([
+        'match_id' => $match2->id,
+        'user_id' => $team->id,
+        'player_id' => null,
+        'player_name' => 'André',
+        'team' => 'away',
+        'present' => true,
+        'created_at' => now(),
+        'updated_at' => now(),
+    ]);
+
+    // Gol órfão de André com assistência órfã de Léo Arquivado na partida 1
+    $orphanAndreGoalId = DB::table('goals')->insertGetId([
+        'user_id' => $team->id,
+        'match_id' => $match1->id,
+        'team' => 'home',
+        'scorer_id' => null,
+        'assist_id' => null,
+        'scorer_name' => '  andré ',
+        'assist_name' => 'LÉO ARQUIVADO',
+        'period' => 1,
+        'elapsed_seconds' => 50,
+        'remaining_seconds' => 550,
+        'recorded_at' => now(),
+        'created_at' => now(),
+        'updated_at' => now(),
+    ]);
+
+    // Gol órfão do nome ambíguo João Pedro
+    $orphanJoaoGoalId = DB::table('goals')->insertGetId([
+        'user_id' => $team->id,
+        'match_id' => $match1->id,
+        'team' => 'home',
+        'scorer_id' => null,
+        'assist_id' => null,
+        'scorer_name' => 'João Pedro',
+        'assist_name' => 'Joao Pedro',
+        'period' => 2,
+        'elapsed_seconds' => 100,
+        'remaining_seconds' => 500,
+        'recorded_at' => now(),
+        'created_at' => now(),
+        'updated_at' => now(),
+    ]);
+
+    // Gol órfão com nome "André" no thirdTeam (que NÃO tem jogador chamado André) -> não pode ligar ao André do $team nem do $otherTeam
+    $this->actingAs($thirdTeam)->post('/partidas', matchPayload($thirdTeam, $thirdOther))->assertRedirect();
+    $thirdMatch = HockeyMatch::withoutGlobalScopes()->where('user_id', $thirdTeam->id)->firstOrFail();
+    $thirdTeamOrphanGoalId = DB::table('goals')->insertGetId([
+        'user_id' => $thirdTeam->id,
+        'match_id' => $thirdMatch->id,
+        'team' => 'home',
+        'scorer_id' => null,
+        'assist_id' => null,
+        'scorer_name' => 'André',
+        'assist_name' => null,
+        'period' => 1,
+        'elapsed_seconds' => 15,
+        'remaining_seconds' => 585,
+        'recorded_at' => now(),
+        'created_at' => now(),
+        'updated_at' => now(),
+    ]);
+
+    // Gol que JÁ estava vinculado antes do relinker (na partida 2) — não pode ser desfeito pelo down()
+    $preLinkedGoalId = Goal::withoutGlobalScopes()
+        ->where('match_id', $match2->id)
+        ->where('scorer_id', $andre->id)
+        ->value('id');
+    expect($preLinkedGoalId)->not->toBeNull();
+
+    // 1ª execução do relinker com chunkSize=1
+    $relinkedFirstRun = OrphanStatsRelinker::run(chunkSize: 1);
+
+    // Deve ter religado:
+    // 1) match_players de André na match1
+    // 2) match_players de Léo Arquivado na match1
+    // 3) scorer_id de André em $orphanAndreGoalId
+    // 4) assist_id de Léo Arquivado em $orphanAndreGoalId
+    expect($relinkedFirstRun)->toBe(4);
+
+    expect(DB::table('goals')->where('id', $orphanAndreGoalId)->value('scorer_id'))->toBe($andre->id)
+        ->and(DB::table('goals')->where('id', $orphanAndreGoalId)->value('assist_id'))->toBe($archivedUnique->id)
+        ->and(DB::table('match_players')->where('id', $orphanLeoMpId)->value('player_id'))->toBe($archivedUnique->id)
+        ->and(DB::table('match_players')->where('match_id', $match1->id)->where('player_id', $andre->id)->exists())->toBeTrue();
+
+    // Ambíguo (João Pedro: $joao1 e $joao2) permanece NULL
+    expect(DB::table('goals')->where('id', $orphanJoaoGoalId)->value('scorer_id'))->toBeNull()
+        ->and(DB::table('goals')->where('id', $orphanJoaoGoalId)->value('assist_id'))->toBeNull()
+        ->and(DB::table('match_players')->where('id', $orphanJoaoMpId)->value('player_id'))->toBeNull();
+
+    // Linha órfã que colidiria com (match2, andre->id) permanece NULL
+    expect(DB::table('match_players')->where('id', $collisionOrphanMpId)->value('player_id'))->toBeNull();
+
+    // Outro usuário ($thirdTeam) sem jogador "André" permanece NULL (isolamento entre tenants)
+    expect(DB::table('goals')->where('id', $thirdTeamOrphanGoalId)->value('scorer_id'))->toBeNull();
+
+    // 2ª execução: totalmente idempotente
+    $migration = require database_path('migrations/2026_11_28_000006_relink_orphan_player_stats.php');
+    $relinkedSecondRun = OrphanStatsRelinker::run(chunkSize: 1);
+    $migration->up();
+
+    expect($relinkedSecondRun)->toBe(0)
+        ->and(DB::table('player_relinks')->count())->toBe(4);
+
+    // Reversão (down): desfaz SOMENTE os 4 vínculos registrados em player_relinks e remove a tabela player_relinks
+    $migration->down();
+
+    expect(Schema::hasTable('player_relinks'))->toBeFalse()
+        ->and(DB::table('goals')->where('id', $orphanAndreGoalId)->value('scorer_id'))->toBeNull()
+        ->and(DB::table('goals')->where('id', $orphanAndreGoalId)->value('assist_id'))->toBeNull()
+        ->and(DB::table('match_players')->where('id', $orphanLeoMpId)->value('player_id'))->toBeNull()
+        ->and(DB::table('match_players')->where('match_id', $match1->id)->where('player_name', 'ANDRE')->value('player_id'))->toBeNull();
+
+    // O gol e o match_player que já pertenciam a André originalmente na partida 2 continuam intactos!
+    expect(DB::table('goals')->where('id', $preLinkedGoalId)->value('scorer_id'))->toBe($andre->id)
+        ->and(DB::table('match_players')->where('match_id', $match2->id)->where('player_id', $andre->id)->exists())->toBeTrue();
+
+    // Re-executar up() após down() recria a tabela e religa novamente
+    $migration->up();
+    expect(Schema::hasTable('player_relinks'))->toBeTrue()
+        ->and(DB::table('goals')->where('id', $orphanAndreGoalId)->value('scorer_id'))->toBe($andre->id)
+        ->and(DB::table('goals')->where('id', $orphanAndreGoalId)->value('assist_id'))->toBe($archivedUnique->id);
 });
