@@ -1,5 +1,11 @@
 <script setup lang="ts">
 import { useToast } from '@/composables/useToast';
+import {
+    canvasToBlob,
+    downloadBlob,
+    line,
+    roundedRect,
+} from '@/lib/canvasShare';
 import type { MatchGoalProp, PublicMatchProp } from '@/types/hockey';
 import { Share2 } from 'lucide-vue-next';
 
@@ -9,37 +15,6 @@ const props = defineProps<{
 }>();
 
 const toast = useToast();
-
-function roundedRect(
-    context: CanvasRenderingContext2D,
-    x: number,
-    y: number,
-    width: number,
-    height: number,
-    radius: number,
-) {
-    context.beginPath();
-    context.moveTo(x + radius, y);
-    context.arcTo(x + width, y, x + width, y + height, radius);
-    context.arcTo(x + width, y + height, x, y + height, radius);
-    context.arcTo(x, y + height, x, y, radius);
-    context.arcTo(x, y, x + width, y, radius);
-    context.closePath();
-}
-
-function truncate(value: string, max = 28): string {
-    return value.length > max ? `${value.slice(0, max - 1)}…` : value;
-}
-
-function line(
-    context: CanvasRenderingContext2D,
-    text: string,
-    x: number,
-    y: number,
-    maxWidth: number,
-) {
-    context.fillText(truncate(text), x, y, maxWidth);
-}
 
 async function shareScore() {
     const canvas = document.createElement('canvas');
@@ -67,7 +42,11 @@ async function shareScore() {
     context.fillText('HOCKEY GAME', 540, 95);
     context.fillStyle = '#94a3b8';
     context.font = '600 25px system-ui, sans-serif';
-    context.fillText(props.match.finished_at ?? props.match.started_at ?? 'Partida salva', 540, 142);
+    context.fillText(
+        props.match.finished_at ?? props.match.started_at ?? 'Partida salva',
+        540,
+        142,
+    );
 
     roundedRect(context, 105, 205, 870, 385, 34);
     context.fillStyle = 'rgba(255,255,255,0.07)';
@@ -83,7 +62,11 @@ async function shareScore() {
     context.fillRect(660, 345, 270, 12);
     context.fillStyle = '#ffffff';
     context.font = '800 150px system-ui, sans-serif';
-    context.fillText(`${props.match.home_score}  ×  ${props.match.away_score}`, 540, 490);
+    context.fillText(
+        `${props.match.home_score}  ×  ${props.match.away_score}`,
+        540,
+        490,
+    );
 
     context.textAlign = 'left';
     context.fillStyle = '#f8fafc';
@@ -108,9 +91,7 @@ async function shareScore() {
     context.font = '600 24px system-ui, sans-serif';
     context.fillText('hockey game · placar compartilhável', 540, 1260);
 
-    const blob = await new Promise<Blob | null>((resolve) =>
-        canvas.toBlob(resolve, 'image/png'),
-    );
+    const blob = await canvasToBlob(canvas);
     if (!blob) {
         toast.error('Não foi possível gerar a imagem do placar.');
         return;
@@ -126,12 +107,7 @@ async function shareScore() {
             if ((error as DOMException).name === 'AbortError') return;
         }
     }
-    const url = URL.createObjectURL(blob);
-    const anchor = document.createElement('a');
-    anchor.href = url;
-    anchor.download = filename;
-    anchor.click();
-    URL.revokeObjectURL(url);
+    downloadBlob(blob, filename);
     toast.success('Imagem do placar baixada.');
 }
 </script>

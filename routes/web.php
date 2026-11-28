@@ -11,7 +11,9 @@ use App\Http\Controllers\DrawController;
 use App\Http\Controllers\MatchController;
 use App\Http\Controllers\MatchPublicLinkController;
 use App\Http\Controllers\PlayerController;
+use App\Http\Controllers\PlayerPublicLinkController;
 use App\Http\Controllers\PublicMatchController;
+use App\Http\Controllers\PublicPlayerController;
 use App\Http\Controllers\SessionStateController;
 use App\Http\Controllers\StatsController;
 use App\Http\Controllers\TeamController;
@@ -42,6 +44,9 @@ Route::middleware(['auth'])->group(function () {
     Route::post('partidas/{match}/link-publico', [MatchPublicLinkController::class, 'store'])->name('matches.public-link.store');
     Route::post('partidas/{match}/link-publico/regenerar', [MatchPublicLinkController::class, 'regenerate'])->name('matches.public-link.regenerate');
     Route::delete('partidas/{match}/link-publico', [MatchPublicLinkController::class, 'destroy'])->name('matches.public-link.destroy');
+    Route::post('jogadores/{player}/link-publico', [PlayerPublicLinkController::class, 'store'])->name('players.public-link.store');
+    Route::post('jogadores/{player}/link-publico/regenerar', [PlayerPublicLinkController::class, 'regenerate'])->name('players.public-link.regenerate');
+    Route::delete('jogadores/{player}/link-publico', [PlayerPublicLinkController::class, 'destroy'])->name('players.public-link.destroy');
     Route::get('estatisticas', StatsController::class)->name('stats.index');
     Route::get('estatisticas/jogadores/{player}', [StatsController::class, 'showPlayer'])->name('stats.players.show');
     Route::get('time', [TeamController::class, 'edit'])->name('team.edit');
@@ -102,6 +107,16 @@ Route::middleware(['throttle:120,1'])
     ->get('p/partidas/{token}/imagem.png', [PublicMatchController::class, 'image'])
     ->where(['token' => '[A-Za-z0-9]{40}'])
     ->name('public.matches.image');
+
+Route::middleware(['throttle:120,1'])
+    ->get('p/jogadores/{token}', [PublicPlayerController::class, 'show'])
+    ->where(['token' => '[A-Za-z0-9]{40}'])
+    ->name('public.players.show');
+
+Route::middleware(['throttle:120,1'])
+    ->get('p/jogadores/{token}/imagem.png', [PublicPlayerController::class, 'image'])
+    ->where(['token' => '[A-Za-z0-9]{40}'])
+    ->name('public.players.image');
 
 Route::middleware(['throttle:120,1'])
     ->prefix('p/campeonatos/{token}')

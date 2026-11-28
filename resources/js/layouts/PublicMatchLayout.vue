@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import ToastContainer from '@/components/common/ToastContainer.vue';
 import { useAppearance, type Appearance } from '@/composables/useAppearance';
 import { History, Monitor, Moon, Sun } from 'lucide-vue-next';
 
@@ -77,5 +78,6 @@ const appearanceOptions: {
         <main class="mx-auto max-w-6xl px-4 py-5 sm:py-8">
             <slot />
         </main>
+        <ToastContainer />
     </div>
 </template>

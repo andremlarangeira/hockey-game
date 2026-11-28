@@ -115,3 +115,21 @@ export interface PublicMatchProp {
 export interface SavedMatchProp extends PublicMatchProp {
     id: number;
 }
+
+export interface PlayerCardProp {
+    id?: number;
+    name: string;
+    jersey_number: number;
+    photo_url: string | null;
+    level: number | string;
+    archived: boolean;
+    goals: number;
+    assists: number;
+    points: number;
+    games: number;
+    points_per_game: number | null;
+    frequency: number;
+    last_match_at: string | null;
+}
+
+export type PlayerPublicLinkProp = MatchPublicLinkProp;

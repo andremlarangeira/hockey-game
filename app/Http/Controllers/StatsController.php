@@ -4,8 +4,8 @@ namespace App\Http\Controllers;
 
 use App\Models\HockeyMatch;
 use App\Models\Player;
+use App\Support\PlayerStatsCalculator;
 use Carbon\CarbonImmutable;
-use Illuminate\Database\Query\Builder;
 use Illuminate\Http\Request;
 use Illuminate\Pagination\LengthAwarePaginator;
 use Illuminate\Support\Collection;
@@ -15,6 +15,10 @@ use Inertia\Response;
 
 final class StatsController extends Controller
 {
+    public function __construct(
+        private readonly PlayerStatsCalculator $calculator,
+    ) {}
+
     public function __invoke(Request $request): Response
     {
         $period = $this->period($request);
@@ -33,17 +37,20 @@ final class StatsController extends Controller
     {
         $period = $this->period($request);
         $userId = (int) $request->user()->id;
-        $totals = $this->playerTotals($userId, $player->id, $period);
-        $playerAttendance = $this->playerAttendance($userId, $player->id, $period);
+        $cardStats = $this->calculator->playerCardStats($userId, $player->id, $period);
+        $enabled = $player->public_enabled_at !== null && $player->public_token !== null;
 
         return Inertia::render('stats/Player', [
             'player' => [
                 ...$player->toArray(),
                 'archived' => $player->isArchived(),
-                ...$totals,
-                'points_per_game' => $totals['games'] > 0 ? round($totals['points'] / $totals['games'], 2) : null,
-                'frequency' => $playerAttendance['percentage'],
-                'last_match_at' => $playerAttendance['last_match_at'],
+                ...$cardStats,
+            ],
+            'public_link' => [
+                'enabled' => $enabled,
+                'url' => $enabled
+                    ? route('public.players.show', ['token' => $player->public_token])
+                    : null,
             ],
             'matches' => $this->playerMatches($userId, $player, $period),
             'trend' => $this->playerTrend($userId, $player->id, $period),
@@ -63,7 +70,7 @@ final class StatsController extends Controller
             'to' => ['nullable', 'date_format:Y-m-d', 'after_or_equal:from'],
         ]);
         $key = $data['period'] ?? 'all';
-        $timezone = $this->displayTimezone();
+        $timezone = $this->calculator->displayTimezone();
         $start = null;
         $end = null;
         $label = 'Tudo';
@@ -97,32 +104,16 @@ final class StatsController extends Controller
         ];
     }
 
-    /** @param array{utc_from: string|null, utc_to: string|null} $period */
-    private function applyPeriod(Builder $query, array $period, string $table = 'matches'): Builder
-    {
-        if ($period['utc_from'] !== null && $period['utc_to'] !== null)
-        {
-            $expression = match ($table)
-            {
-                'matches' => 'coalesce(matches.finished_at, matches.started_at, matches.created_at)',
-                'stat_matches' => 'coalesce(stat_matches.finished_at, stat_matches.started_at, stat_matches.created_at)',
-                default => throw new \InvalidArgumentException('Tabela de partidas inválida.'),
-            };
-            $query->whereBetween(DB::raw($expression), [$period['utc_from'], $period['utc_to']]);
-        }
-
-        return $query;
-    }
-
-    /** @param array{utc_from: string|null, utc_to: string|null} $period
+    /**
+     * @param  array{utc_from: string|null, utc_to: string|null}  $period
      * @return array<int, array<string, mixed>>
      */
     private function ranking(Request $request, array $period): array
     {
         $userId = (int) $request->user()->id;
-        $goals = $this->goalCounts($userId, 'scorer_id', $period);
-        $assists = $this->goalCounts($userId, 'assist_id', $period);
-        $games = $this->appearanceCounts($userId, $period);
+        $goals = $this->calculator->goalCounts($userId, 'scorer_id', $period);
+        $assists = $this->calculator->goalCounts($userId, 'assist_id', $period);
+        $games = $this->calculator->appearanceCounts($userId, $period);
 
         $rows = $request->user()->players()
             ->leftJoinSub($goals, 'gols', fn ($join) => $join->on('players.id', '=', 'gols.player_id'))
@@ -172,7 +163,7 @@ final class StatsController extends Controller
             if ($period['utc_from'] !== null)
             {
                 $orphanGames->join('matches as stat_matches', 'stat_matches.id', '=', 'match_players.match_id')->where('stat_matches.user_id', $userId);
-                $this->applyPeriod($orphanGames, $period, 'stat_matches');
+                $this->calculator->applyPeriod($orphanGames, $period, 'stat_matches');
             }
             $gamesByName = $orphanGames->groupByRaw('trim(match_players.player_name)')->pluck('total', 'player_name');
             $id = -1;
@@ -188,7 +179,8 @@ final class StatsController extends Controller
         return $rows;
     }
 
-    /** @param array{utc_from: string|null, utc_to: string|null} $period
+    /**
+     * @param  array{utc_from: string|null, utc_to: string|null}  $period
      * @return Collection<int, array{player_name: string, total: int}>
      */
     private function orphanCounts(int $userId, string $nameColumn, string $idColumn, array $period): Collection
@@ -207,7 +199,7 @@ final class StatsController extends Controller
         if ($period['utc_from'] !== null)
         {
             $query->join('matches as stat_matches', 'stat_matches.id', '=', 'goals.match_id')->where('stat_matches.user_id', $userId);
-            $this->applyPeriod($query, $period, 'stat_matches');
+            $this->calculator->applyPeriod($query, $period, 'stat_matches');
         }
 
         return $query->groupByRaw($nameColumn === 'scorer_name' ? 'trim(goals.scorer_name)' : 'trim(goals.assist_name)')
@@ -218,101 +210,26 @@ final class StatsController extends Controller
             ]);
     }
 
-    /** @param array{utc_from: string|null, utc_to: string|null} $period */
-    private function goalCounts(int $userId, string $column, array $period, ?int $playerId = null): Builder
-    {
-        if ($column === 'scorer_id')
-        {
-            $query = DB::table('goals')->selectRaw('goals.scorer_id as player_id, count(*) as total')->whereNotNull('goals.scorer_id');
-        }
-        else
-        {
-            $query = DB::table('goals')->selectRaw('goals.assist_id as player_id, count(*) as total')->whereNotNull('goals.assist_id');
-        }
-        $query->where('goals.user_id', $userId);
-        if ($period['utc_from'] !== null)
-        {
-            $query->join('matches as stat_matches', 'stat_matches.id', '=', 'goals.match_id')->where('stat_matches.user_id', $userId);
-            $this->applyPeriod($query, $period, 'stat_matches');
-        }
-        if ($playerId !== null)
-        {
-            $query->where($column === 'scorer_id' ? 'goals.scorer_id' : 'goals.assist_id', $playerId);
-        }
-
-        return $query->groupBy($column === 'scorer_id' ? 'goals.scorer_id' : 'goals.assist_id');
-    }
-
-    /** @param array{utc_from: string|null, utc_to: string|null} $period */
-    private function appearanceCounts(int $userId, array $period, ?int $playerId = null): Builder
-    {
-        $query = DB::table('match_players')
-            ->selectRaw('match_players.player_id, count(*) as total')->where('match_players.user_id', $userId)
-            ->where('match_players.present', true)->whereNotNull('match_players.player_id');
-        if ($period['utc_from'] !== null)
-        {
-            $query->join('matches as stat_matches', 'stat_matches.id', '=', 'match_players.match_id')->where('stat_matches.user_id', $userId);
-            $this->applyPeriod($query, $period, 'stat_matches');
-        }
-        if ($playerId !== null)
-        {
-            $query->where('match_players.player_id', $playerId);
-        }
-
-        return $query->groupBy('match_players.player_id');
-    }
-
-    /** @param array{utc_from: string|null, utc_to: string|null} $period
-     * @return array{goals: int, assists: int, points: int, games: int}
-     */
-    private function playerTotals(int $userId, int $playerId, array $period): array
-    {
-        $goals = (int) ($this->goalCounts($userId, 'scorer_id', $period, $playerId)->value('total') ?? 0);
-        $assists = (int) ($this->goalCounts($userId, 'assist_id', $period, $playerId)->value('total') ?? 0);
-        $games = (int) ($this->appearanceCounts($userId, $period, $playerId)->value('total') ?? 0);
-
-        return ['goals' => $goals, 'assists' => $assists, 'points' => $goals + $assists, 'games' => $games];
-    }
-
-    /** @param array{utc_from: string|null, utc_to: string|null} $period
-     * @return array{percentage: float, last_match_at: string|null}
-     */
-    private function playerAttendance(int $userId, int $playerId, array $period): array
-    {
-        $matches = DB::table('matches')->where('user_id', $userId);
-        $this->applyPeriod($matches, $period);
-        $total = (int) $matches->count();
-        $games = (int) ($this->appearanceCounts($userId, $period, $playerId)->value('total') ?? 0);
-        $last = DB::table('match_players')->join('matches', 'matches.id', '=', 'match_players.match_id')
-            ->where('match_players.user_id', $userId)->where('match_players.player_id', $playerId)->where('match_players.present', true)
-            ->where('matches.user_id', $userId)->selectRaw('max(coalesce(matches.finished_at, matches.started_at, matches.created_at)) as last_played_at');
-        $this->applyPeriod($last, $period);
-        $date = $last->value('last_played_at');
-
-        return [
-            'percentage' => $total > 0 ? round(($games / $total) * 100, 1) : 0.0,
-            'last_match_at' => $date ? CarbonImmutable::parse($date)->timezone($this->displayTimezone())->format('d/m/Y H:i') : null,
-        ];
-    }
-
-    /** @param array{utc_from: string|null, utc_to: string|null} $period
+    /**
+     * @param  array{utc_from: string|null, utc_to: string|null}  $period
      * @return array{total_games: int, players: array<int, array<string, mixed>>, missing: array<int, array<string, mixed>>}
      */
     private function attendance(Request $request, array $period): array
     {
         $userId = (int) $request->user()->id;
         $matches = DB::table('matches')->where('user_id', $userId);
-        $this->applyPeriod($matches, $period);
+        $this->calculator->applyPeriod($matches, $period);
         $totalGames = (int) $matches->count();
-        $counts = $this->appearanceCounts($userId, $period)->pluck('total', 'player_id')->map(fn ($value): int => (int) $value)->all();
+        $counts = $this->calculator->appearanceCounts($userId, $period)->pluck('total', 'player_id')->map(fn ($value): int => (int) $value)->all();
         $lastPlayed = DB::table('match_players')->join('matches', 'matches.id', '=', 'match_players.match_id')
             ->where('match_players.user_id', $userId)->where('match_players.present', true)->whereNotNull('match_players.player_id')
             ->where('matches.user_id', $userId)->selectRaw('match_players.player_id, max(coalesce(matches.finished_at, matches.started_at, matches.created_at)) as last_played_at');
-        $this->applyPeriod($lastPlayed, $period);
+        $this->calculator->applyPeriod($lastPlayed, $period);
         $lastPlayed = $lastPlayed->groupBy('match_players.player_id')->pluck('last_played_at', 'player_id');
-        $now = now($this->displayTimezone())->startOfDay();
-        $players = $request->user()->players()->active()->orderBy('name')->get()->map(function (Player $player) use ($counts, $lastPlayed, $totalGames, $now): array {
-            $last = isset($lastPlayed[$player->id]) ? CarbonImmutable::parse($lastPlayed[$player->id])->timezone($this->displayTimezone()) : null;
+        $timezone = $this->calculator->displayTimezone();
+        $now = now($timezone)->startOfDay();
+        $players = $request->user()->players()->active()->orderBy('name')->get()->map(function (Player $player) use ($counts, $lastPlayed, $totalGames, $now, $timezone): array {
+            $last = isset($lastPlayed[$player->id]) ? CarbonImmutable::parse($lastPlayed[$player->id])->timezone($timezone) : null;
             $games = $counts[$player->id] ?? 0;
 
             return ['id' => $player->id, 'name' => $player->name, 'jersey_number' => $player->jersey_number, 'photo_url' => $player->photo_url,
@@ -337,7 +254,7 @@ final class StatsController extends Controller
             ->where('matches.user_id', $userId)->where('match_players.player_id', $player->id)->where('match_players.present', true)
             ->select('matches.*', 'match_players.team as player_side')->selectRaw('coalesce(personal_goals.player_goals, 0) as player_goals, coalesce(personal_goals.player_assists, 0) as player_assists')
             ->orderByDesc(DB::raw('coalesce(matches.finished_at, matches.started_at, matches.created_at)'));
-        $this->applyPeriod($query->getQuery(), $period);
+        $this->calculator->applyPeriod($query->getQuery(), $period);
 
         return $query->paginate(12)->withQueryString()->through(
             fn (HockeyMatch $match) => $this->playerMatchRow($match),
@@ -369,7 +286,8 @@ final class StatsController extends Controller
         return [...$row, 'side' => 'home'];
     }
 
-    /** @param array{utc_from: string|null, utc_to: string|null} $period
+    /**
+     * @param  array{utc_from: string|null, utc_to: string|null}  $period
      * @return array<int, array{month: string, label: string, points: int}>
      */
     private function playerTrend(int $userId, int $playerId, array $period): array
@@ -378,9 +296,10 @@ final class StatsController extends Controller
             ->where(fn ($query) => $query->where('goals.scorer_id', $playerId)->orWhere('goals.assist_id', $playerId))
             ->select('goals.scorer_id', 'goals.assist_id', 'matches.finished_at', 'matches.started_at', 'matches.created_at')->get();
         $buckets = [];
+        $timezone = $this->calculator->displayTimezone();
         foreach ($rows as $row)
         {
-            $at = CarbonImmutable::parse($row->finished_at ?? $row->started_at ?? $row->created_at)->timezone($this->displayTimezone());
+            $at = CarbonImmutable::parse($row->finished_at ?? $row->started_at ?? $row->created_at)->timezone($timezone);
             if ($period['utc_from'] && ($at->utc()->toDateTimeString() < $period['utc_from'] || $at->utc()->toDateTimeString() > $period['utc_to']))
             {
                 continue;
@@ -391,7 +310,7 @@ final class StatsController extends Controller
         ksort($buckets);
 
         return collect($buckets)->map(fn (int $points, string $month): array => ['month' => $month,
-            'label' => $this->monthLabel(CarbonImmutable::createFromFormat('!Y-m', $month, $this->displayTimezone()) ?: CarbonImmutable::now()), 'points' => $points])->values()->all();
+            'label' => $this->monthLabel(CarbonImmutable::createFromFormat('!Y-m', $month, $timezone) ?: CarbonImmutable::now()), 'points' => $points])->values()->all();
     }
 
     /** @return array<int, int> */
@@ -400,9 +319,10 @@ final class StatsController extends Controller
         $dates = $load
             ? DB::table('matches')->where('user_id', $userId)->select(['finished_at', 'started_at', 'created_at'])->get()
             : DB::table('match_players')->where('user_id', $userId)->select(['created_at'])->get();
+        $timezone = $this->calculator->displayTimezone();
 
         return $dates
-            ->map(fn ($match): int => CarbonImmutable::parse($match->finished_at ?? $match->started_at ?? $match->created_at)->timezone($this->displayTimezone())->year)
+            ->map(fn ($match): int => CarbonImmutable::parse($match->finished_at ?? $match->started_at ?? $match->created_at)->timezone($timezone)->year)
             ->unique()->sortDesc()->values()->all();
     }
 
@@ -410,12 +330,7 @@ final class StatsController extends Controller
     {
         $date = $match->finished_at ?? $match->started_at ?? $match->created_at;
 
-        return $date?->timezone($this->displayTimezone())->format('d/m/Y H:i');
-    }
-
-    private function displayTimezone(): string
-    {
-        return (string) config('app.display_timezone', 'America/Sao_Paulo');
+        return $date?->timezone($this->calculator->displayTimezone())->format('d/m/Y H:i');
     }
 
     private function monthLabel(CarbonImmutable $date): string

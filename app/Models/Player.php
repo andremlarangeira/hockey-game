@@ -5,6 +5,7 @@ namespace App\Models;
 use App\Models\Concerns\BelongsToTeam;
 use Database\Factories\PlayerFactory;
 use Illuminate\Database\Eloquent\Attributes\Fillable;
+use Illuminate\Database\Eloquent\Attributes\Hidden;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
@@ -22,9 +23,12 @@ use Illuminate\Support\Facades\Storage;
  * @property bool $present
  * @property Carbon|null $presence_changed_at
  * @property Carbon|null $archived_at
+ * @property string|null $public_token
+ * @property Carbon|null $public_enabled_at
  * @property-read string|null $photo_url
  */
-#[Fillable(['name', 'jersey_number', 'photo_path', 'level', 'present', 'presence_changed_at', 'archived_at'])]
+#[Fillable(['name', 'jersey_number', 'photo_path', 'level', 'present', 'presence_changed_at', 'archived_at', 'public_token', 'public_enabled_at'])]
+#[Hidden(['public_token', 'public_enabled_at'])]
 class Player extends Model
 {
     use BelongsToTeam;
@@ -41,6 +45,7 @@ class Player extends Model
             'present' => 'boolean',
             'presence_changed_at' => 'datetime',
             'archived_at' => 'datetime',
+            'public_enabled_at' => 'datetime',
         ];
     }
 

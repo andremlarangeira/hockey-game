@@ -7,8 +7,43 @@ use App\Models\Player;
 use App\Support\MatchPlayersBackfill;
 use Illuminate\Database\Events\QueryExecuted;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Route;
+use Illuminate\Support\Str;
+use Inertia\Testing\AssertableInertia as Assert;
 
 require_once __DIR__.'/../matchHelpers.php';
+
+/** @param array<mixed> $value */
+function assertPlayerPublicPropsHaveNoPrivateData(array $value): void
+{
+    $forbidden = [
+        'id',
+        'user_id',
+        'email',
+        'password',
+        'client_uuid',
+        'public_token',
+        'public_enabled_at',
+        'settings',
+        'photo_path',
+        'logo_path',
+        'present',
+        'presence_changed_at',
+        'archived_at',
+        'created_at',
+        'updated_at',
+    ];
+
+    foreach ($value as $key => $item)
+    {
+        expect($forbidden)->not->toContain((string) $key);
+
+        if (is_array($item))
+        {
+            assertPlayerPublicPropsHaveNoPrivateData($item);
+        }
+    }
+}
 
 test('estatísticas somam gols e assistências e ordenam por pontos, gols, assistências e nome', function () {
     [$team, $first] = $this->teamWithPlayer();
@@ -477,4 +512,199 @@ test('backfill de match_players popula partidas legadas com jogador ativo, arqui
     // down() do backfill não apaga dados da partida
     $migration->down();
     expect(HockeyMatch::withoutGlobalScopes()->find($match->id))->not->toBeNull();
+});
+
+test('dono ativa, reutiliza, regenera e desativa o link público do cartão do jogador via redirect e via fetch JSON', function () {
+    [$owner, $player] = $this->teamWithPlayer();
+
+    $this->actingAs($owner)
+        ->postJson(route('players.public-link.store', $player))
+        ->assertOk()
+        ->assertJsonPath('enabled', true);
+
+    $player->refresh();
+    $firstToken = $player->public_token;
+    $firstEnabledAt = $player->public_enabled_at;
+    expect($firstToken)->toBeString()->toHaveLength(40)
+        ->and($firstEnabledAt)->not->toBeNull();
+
+    // URL presente nas props da página autenticada do jogador
+    $this->actingAs($owner)
+        ->get(route('stats.players.show', $player))
+        ->assertOk()
+        ->assertInertia(fn (Assert $page) => $page
+            ->component('stats/Player')
+            ->where('public_link.enabled', true)
+            ->where('public_link.url', route('public.players.show', ['token' => $firstToken])));
+
+    // Reativar reutiliza o mesmo token
+    $this->actingAs($owner)
+        ->post(route('players.public-link.store', $player))
+        ->assertRedirect();
+    expect($player->fresh()->public_token)->toBe($firstToken);
+
+    // Regenerar troca o token e invalida o antigo
+    $this->actingAs($owner)
+        ->post(route('players.public-link.regenerate', $player))
+        ->assertRedirect();
+
+    $secondToken = $player->fresh()->public_token;
+    expect($secondToken)->toBeString()->toHaveLength(40)->not->toBe($firstToken);
+
+    $this->actingAsGuest();
+    $this->get(route('public.players.show', $firstToken))->assertNotFound();
+    $this->get(route('public.players.show', $secondToken))->assertOk();
+
+    // Desativar zera token e public_enabled_at
+    $this->actingAs($owner)
+        ->delete(route('players.public-link.destroy', $player))
+        ->assertRedirect();
+
+    $player->refresh();
+    expect($player->public_token)->toBeNull()
+        ->and($player->public_enabled_at)->toBeNull();
+
+    $this->actingAsGuest();
+    $this->get(route('public.players.show', $secondToken))->assertNotFound();
+});
+
+test('isolamento do link público do jogador: visitante redireciona para login e outro usuário recebe 404', function () {
+    [$owner, $player] = $this->teamWithPlayer();
+    [$foreignTeam] = $this->teamWithPlayer();
+
+    foreach (Route::getRoutes() as $route)
+    {
+        if (str_starts_with((string) $route->getName(), 'public.players.'))
+        {
+            expect($route->methods())->toBe(['GET', 'HEAD']);
+        }
+    }
+
+    $this->actingAsGuest();
+    $this->get('/p/jogadores/'.str_repeat('z', 40))->assertNotFound();
+
+    $disabledToken = Str::random(40);
+    $player->forceFill(['public_token' => $disabledToken, 'public_enabled_at' => null])->save();
+    $this->get('/p/jogadores/'.$disabledToken)->assertNotFound();
+
+    $this->post(route('players.public-link.store', $player))->assertRedirect(route('login'));
+    $this->post(route('players.public-link.regenerate', $player))->assertRedirect(route('login'));
+    $this->delete(route('players.public-link.destroy', $player))->assertRedirect(route('login'));
+
+    $this->actingAs($foreignTeam);
+    $this->post(route('players.public-link.store', $player))->assertNotFound();
+    $this->post(route('players.public-link.regenerate', $player))->assertNotFound();
+    $this->delete(route('players.public-link.destroy', $player))->assertNotFound();
+});
+
+test('página pública do cartão do jogador renderiza componente certo, números corretos e payload sem dados privados', function () {
+    [$owner, $scorer] = $this->teamWithPlayer([
+        'primary_color' => '#0f766e',
+        'secondary_color' => '#eab308',
+    ]);
+    $scorer->update(['name' => 'Craque da Quadra', 'jersey_number' => 10, 'level' => 4.5]);
+    $assist = Player::factory()->for($owner)->create(['name' => 'Garçom', 'jersey_number' => 8, 'level' => 4.0]);
+
+    $payload = matchPayload($owner, $scorer, $assist);
+    $payload['started_at'] = '2026-11-19T00:05:00Z';
+    $payload['finished_at'] = '2026-11-19T00:30:00Z';
+    $payload['home_score'] = 2;
+    $payload['goals'][] = [
+        'id' => 'goal-2',
+        'team' => 'home',
+        'scorer_id' => $assist->id,
+        'scorer_name' => $assist->name,
+        'assist_id' => $scorer->id,
+        'assist_name' => $scorer->name,
+        'period' => 2,
+        'elapsed_seconds' => 120,
+        'remaining_seconds' => 480,
+        'recorded_at' => '2026-11-19T00:20:00Z',
+    ];
+
+    $this->actingAs($owner)->post('/partidas', $payload)->assertRedirect();
+    $this->actingAs($owner)->post(route('players.public-link.store', $scorer))->assertRedirect();
+    $token = (string) $scorer->fresh()->public_token;
+
+    $this->actingAsGuest();
+    $response = $this->get(route('public.players.show', $token));
+    $response->assertOk()
+        ->assertHeader('X-Robots-Tag', 'noindex, nofollow')
+        ->assertHeader('Referrer-Policy', 'no-referrer')
+        ->assertInertia(fn (Assert $page) => $page
+            ->component('public/players/Show')
+            ->where('player.name', 'Craque da Quadra')
+            ->where('player.jersey_number', 10)
+            ->where('player.level', 4.5)
+            ->where('player.archived', false)
+            ->where('player.games', 1)
+            ->where('player.goals', 1)
+            ->where('player.assists', 1)
+            ->where('player.points', 2)
+            ->where('player.points_per_game', 2)
+            ->where('player.frequency', 100)
+            ->where('player.last_match_at', '18/11/2026 21:30')
+            ->where('period_label', 'Tudo')
+            ->where('team_colors.secondary_color', '#eab308'));
+
+    $props = $response->viewData('page')['props'];
+    assertPlayerPublicPropsHaveNoPrivateData([
+        'player' => $props['player'],
+        'team_colors' => $props['team_colors'],
+        'period_label' => $props['period_label'],
+    ]);
+    expect($props)->not->toHaveKey('public_link')
+        ->and($props['team'])->toBeNull()
+        ->and($props['auth']['user'])->toBeNull();
+});
+
+test('página pública do jogador inclui Open Graph escapado, imagem PNG 200 para ativo, 404 para desativado e funciona para arquivado com selo', function () {
+    [$owner, $player] = $this->teamWithPlayer();
+    $player->update([
+        'name' => 'Goleador <script>alert(1)</script>',
+        'jersey_number' => 10,
+        'level' => 5.0,
+        'archived_at' => now(),
+        'present' => false,
+    ]);
+
+    $this->actingAs($owner)->post(route('players.public-link.store', $player))->assertRedirect();
+    $token = (string) $player->fresh()->public_token;
+
+    $this->actingAsGuest();
+    $this->get(route('public.players.show', $token))
+        ->assertOk()
+        ->assertInertia(fn (Assert $page) => $page
+            ->component('public/players/Show')
+            ->where('player.archived', true))
+        ->assertSee('property="og:title"', false)
+        ->assertSee('property="og:description"', false)
+        ->assertSee('name="twitter:card" content="summary_large_image"', false)
+        ->assertSee('Goleador &lt;script&gt;alert(1)&lt;/script&gt; #10 — Hockey Game', false)
+        ->assertDontSee('<script>alert(1)</script>', false)
+        ->assertDontSee($owner->email);
+
+    $this->get(route('public.players.image', $token))
+        ->assertOk()
+        ->assertHeader('Content-Type', 'image/png')
+        ->assertHeader('Cache-Control', 'max-age=300, public, s-maxage=300');
+
+    $player->fresh()->forceFill(['public_enabled_at' => null])->save();
+    $this->get(route('public.players.image', $token))->assertNotFound();
+    $this->get(route('public.players.show', $token))->assertNotFound();
+});
+
+test('migration de link público de jogadores é reversível e não destrutiva', function () {
+    [$owner, $player] = $this->teamWithPlayer();
+    $player->update(['name' => 'Intacto', 'jersey_number' => 77]);
+
+    $migration = require database_path('migrations/2026_11_28_000005_add_public_link_to_players_table.php');
+    $migration->down();
+    $migration->up();
+
+    $reloaded = Player::withoutGlobalScopes()->findOrFail($player->id);
+    expect($reloaded->name)->toBe('Intacto')
+        ->and($reloaded->jersey_number)->toBe(77)
+        ->and($reloaded->public_token)->toBeNull()
+        ->and($reloaded->public_enabled_at)->toBeNull();
 });
